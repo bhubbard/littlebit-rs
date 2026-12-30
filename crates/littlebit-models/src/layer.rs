@@ -107,7 +107,7 @@ impl LinearLayer {
                 return Ok(Self::Packed(Box::new(packed)));
             }
             if tensors.contains_key(&unpacked_key) {
-                let lb = LittleBitLinear::from_state_dict(
+                let mut lb = LittleBitLinear::from_state_dict(
                     prefix,
                     tensors,
                     shape,
@@ -117,6 +117,9 @@ impl LinearLayer {
                     spec.dtype,
                     spec.device,
                 )?;
+                if spec.inference_mode == InferenceMode::Unpacked {
+                    lb.fold_for_inference()?;
+                }
                 return Ok(Self::LittleBit(Box::new(lb)));
             }
         }

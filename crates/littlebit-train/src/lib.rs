@@ -14,10 +14,13 @@ pub use data::{
 };
 pub use error::{Result, TrainError};
 pub use eval::{
-    evaluate_multiple_choice, evaluate_perplexity, load_multiple_choice_jsonl,
-    MultipleChoiceExample, PplResult, ZeroShotTaskResult,
+    evaluate_multiple_choice, evaluate_perplexity, evaluate_perplexity_batched,
+    load_multiple_choice_jsonl, MultipleChoiceExample, PplResult, ZeroShotTaskResult,
 };
-pub use loss::{compute_kd_loss, kl_divergence_batchmean, l2l_mse_loss, KdLossBreakdown};
+pub use loss::{
+    compute_kd_loss, compute_kd_loss_chunked, kl_divergence_batchmean,
+    kl_divergence_batchmean_chunked, l2l_mse_loss, KdLossBreakdown,
+};
 pub use scheduler::CosineWarmupScheduler;
 pub use trainer::{KdTrainer, StepMetrics, TrainingConfig, TrainingSummary};
 pub use zero_config::ZeroConfig;

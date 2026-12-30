@@ -48,6 +48,69 @@ pub fn kl_divergence_batchmean(student_logits: &Tensor, teacher_logits: &Tensor)
     Ok((elem_kl.sum_all()? / (batch_size as f64))?)
 }
 
+/// Compute `kl_divergence_batchmean` over `ce_chunk_size`-token slices along the flattened
+/// sequence dimension to cap peak softmax/KL memory on small GPUs (upstream PR #56).
+///
+/// When `ce_chunk_size == 0`, delegates directly to [`kl_divergence_batchmean`].
+///
+/// # Errors
+/// Returns an error if shapes mismatch or tensor ops fail.
+pub fn kl_divergence_batchmean_chunked(
+    student_logits: &Tensor,
+    teacher_logits: &Tensor,
+    ce_chunk_size: usize,
+) -> Result<Tensor> {
+    if ce_chunk_size == 0 {
+        return kl_divergence_batchmean(student_logits, teacher_logits);
+    }
+    if student_logits.dims() != teacher_logits.dims() {
+        return Err(TrainError::InvalidArgument(format!(
+            "logits shape mismatch: student {:?} vs teacher {:?}",
+            student_logits.dims(),
+            teacher_logits.dims()
+        )));
+    }
+    let dims = student_logits.dims();
+    let batch_size = dims.first().copied().unwrap_or(0);
+    let vocab_size = dims.last().copied().unwrap_or(0);
+    if batch_size == 0 || vocab_size == 0 {
+        return Err(TrainError::InvalidArgument(
+            "logits must have non-zero batch and vocab dimensions".to_string(),
+        ));
+    }
+    let total_positions = student_logits.elem_count() / vocab_size;
+    let s_flat = student_logits.reshape((total_positions, vocab_size))?;
+    let t_flat = teacher_logits
+        .detach()
+        .reshape((total_positions, vocab_size))?;
+
+    let mut total_kl: Option<Tensor> = None;
+    let mut start = 0usize;
+    while start < total_positions {
+        let len = ce_chunk_size.min(total_positions - start);
+        let s_chunk = s_flat.narrow(0, start, len)?.to_dtype(DType::F32)?;
+        let t_chunk = t_flat.narrow(0, start, len)?.to_dtype(DType::F32)?;
+
+        let log_p = candle_nn::ops::log_softmax(&s_chunk, D::Minus1)?;
+        let log_q = candle_nn::ops::log_softmax(&t_chunk, D::Minus1)?;
+        let q = log_q.exp()?;
+        let chunk_kl = q.mul(&log_q.sub(&log_p)?)?.sum_all()?;
+
+        total_kl = Some(match total_kl {
+            None => chunk_kl,
+            Some(acc) => acc.add(&chunk_kl)?,
+        });
+        start += len;
+    }
+
+    let summed = total_kl.ok_or_else(|| {
+        TrainError::InvalidArgument(
+            "empty logits passed to kl_divergence_batchmean_chunked".to_string(),
+        )
+    })?;
+    Ok((summed / (batch_size as f64))?)
+}
+
 /// Compute layer-to-layer MSE loss summed over aligned transformer hidden states and scaled by `scale`.
 ///
 /// Matches `KDTrainer.mse_loss` accumulation in `utils/kd_utils.py`.
@@ -100,7 +163,22 @@ pub fn compute_kd_loss(
     teacher_out: &CausalLmOutput,
     l2l_loss_scale: f64,
 ) -> Result<KdLossBreakdown> {
-    let kd = kl_divergence_batchmean(&student_out.logits, &teacher_out.logits)?;
+    compute_kd_loss_chunked(student_out, teacher_out, l2l_loss_scale, 0)
+}
+
+/// Compute combined Knowledge Distillation loss (`KD + L2L MSE`) with optional `ce_chunk_size`
+/// chunking for the logit KL term (upstream PR #56).
+///
+/// # Errors
+/// Returns an error if `hidden_states` are missing or loss calculation fails.
+pub fn compute_kd_loss_chunked(
+    student_out: &CausalLmOutput,
+    teacher_out: &CausalLmOutput,
+    l2l_loss_scale: f64,
+    ce_chunk_size: usize,
+) -> Result<KdLossBreakdown> {
+    let kd =
+        kl_divergence_batchmean_chunked(&student_out.logits, &teacher_out.logits, ce_chunk_size)?;
     let kd_scalar = kd.to_scalar::<f32>()? as f64;
 
     let student_reps = student_out.hidden_states.get(1..).unwrap_or(&[]);
@@ -158,6 +236,40 @@ mod tests {
         // d(KL)/d(s_i) = p_i - q_i
         assert!((grad[0] - (0.5 - q0 as f32)).abs() < 1e-5);
         assert!((grad[1] - (0.5 - q1 as f32)).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn kl_divergence_chunked_matches_unchunked_loss_and_grads() -> Result<()> {
+        let dev = Device::Cpu;
+        let data: Vec<f32> = (0..(2 * 5 * 7))
+            .map(|i| ((i as f32) * 0.37).sin())
+            .collect();
+        let t_data: Vec<f32> = (0..(2 * 5 * 7))
+            .map(|i| ((i as f32) * 0.53).cos())
+            .collect();
+        let s_ref = Var::from_slice(&data, (2, 5, 7), &dev)?;
+        let s_chk = Var::from_slice(&data, (2, 5, 7), &dev)?;
+        let t = Tensor::from_slice(&t_data, (2, 5, 7), &dev)?;
+
+        let kl_ref = kl_divergence_batchmean(s_ref.as_tensor(), &t)?;
+        let kl_chk = kl_divergence_batchmean_chunked(s_chk.as_tensor(), &t, 3)?;
+
+        let loss_diff = (kl_ref.to_scalar::<f32>()? - kl_chk.to_scalar::<f32>()?).abs();
+        assert!(loss_diff < 1e-5, "chunked KL loss diff: {loss_diff}");
+
+        let g_ref = kl_ref
+            .backward()?
+            .get(s_ref.as_tensor())
+            .expect("ref grad")
+            .clone();
+        let g_chk = kl_chk
+            .backward()?
+            .get(s_chk.as_tensor())
+            .expect("chk grad")
+            .clone();
+        let grad_diff = g_ref.sub(&g_chk)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(grad_diff < 1e-5, "chunked KL grad diff: {grad_diff}");
         Ok(())
     }
 }

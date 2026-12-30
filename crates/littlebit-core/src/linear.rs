@@ -240,6 +240,41 @@ impl FactorBranch {
         Ok(out)
     }
 
+    fn fold_branch(
+        &self,
+        quant_func: QuantFunc,
+        binarized: bool,
+        target_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let v_raw = self.v.as_tensor().to_dtype(DType::F32)?;
+        let u_raw = self.u.as_tensor().to_dtype(DType::F32)?;
+        let v_bin = if binarized {
+            binarize_sign_no_grad(&v_raw)?
+        } else {
+            binarize_sign_no_grad(&quant_func.apply(&v_raw)?)?
+        };
+        let u_bin = if binarized {
+            binarize_sign_no_grad(&u_raw)?
+        } else {
+            binarize_sign_no_grad(&quant_func.apply(&u_raw)?)?
+        };
+
+        let v1 = self.v1.as_tensor().to_dtype(DType::F32)?.t()?;
+        let v2 = self.v2.as_tensor().to_dtype(DType::F32)?;
+        let u1 = self.u1.as_tensor().to_dtype(DType::F32)?.t()?;
+        let u2 = self.u2.as_tensor().to_dtype(DType::F32)?;
+
+        let w_in = v_bin
+            .broadcast_mul(&v1)?
+            .broadcast_mul(&v2)?
+            .to_dtype(target_dtype)?;
+        let w_out = u_bin
+            .broadcast_mul(&u1)?
+            .broadcast_mul(&u2)?
+            .to_dtype(target_dtype)?;
+        Ok((w_in, w_out))
+    }
+
     fn push_vars(&self, vars: &mut Vec<Var>) {
         for p in [&self.u, &self.v, &self.u1, &self.u2, &self.v1, &self.v2] {
             if let Some(v) = p.as_var() {
@@ -386,6 +421,16 @@ fn compute_residual_matrix_host(
     residual
 }
 
+/// Pre-folded two-matmul inference weights `W_in = diag(v1)*sign(V)*diag(v2)` and
+/// `W_out = diag(u1)*sign(U)*diag(u2)` (upstream PR #28).
+#[derive(Debug, Clone)]
+struct FoldedInference {
+    /// Transposed input factor `(in_features, total_split_dim)`.
+    w_in_t: Tensor,
+    /// Transposed output factor `(total_split_dim, out_features)`.
+    w_out_t: Tensor,
+}
+
 /// Sub-1-bit factorized linear layer matching upstream `quantization.modules.LittleBitLinear`.
 #[derive(Debug, Clone)]
 pub struct LittleBitLinear {
@@ -397,6 +442,7 @@ pub struct LittleBitLinear {
     main: FactorBranch,
     residual: Option<FactorBranch>,
     bias: Option<Param>,
+    folded: Option<FoldedInference>,
 }
 
 impl LittleBitLinear {
@@ -506,6 +552,7 @@ impl LittleBitLinear {
             main,
             residual: residual_branch,
             bias: bias_param,
+            folded: None,
         })
     }
 
@@ -561,6 +608,7 @@ impl LittleBitLinear {
             main,
             residual,
             bias,
+            folded: None,
         })
     }
 
@@ -665,6 +713,7 @@ impl LittleBitLinear {
             main,
             residual,
             bias,
+            folded: None,
         })
     }
 
@@ -686,11 +735,16 @@ impl LittleBitLinear {
         out_dims.push(self.out_features);
 
         let x_2d = x.reshape((batch_rows, self.in_features))?;
-        let mut y = self.main.forward(&x_2d, self.quant_func, self.binarized)?;
-        if let Some(res) = &self.residual {
-            let r = res.forward(&x_2d, self.quant_func, self.binarized)?;
-            y = y.add(&r)?;
-        }
+        let mut y = if let Some(folded) = &self.folded {
+            x_2d.matmul(&folded.w_in_t)?.matmul(&folded.w_out_t)?
+        } else {
+            let mut y = self.main.forward(&x_2d, self.quant_func, self.binarized)?;
+            if let Some(res) = &self.residual {
+                let r = res.forward(&x_2d, self.quant_func, self.binarized)?;
+                y = y.add(&r)?;
+            }
+            y
+        };
         if let Some(b) = &self.bias {
             let bt = b.as_tensor();
             let bt = if bt.dtype() == y.dtype() {
@@ -930,6 +984,49 @@ impl LittleBitLinear {
             *b = Param::Trainable(Var::from_tensor(&b.as_tensor().detach())?);
         }
         self.binarized = false;
+        self.folded = None;
+        Ok(())
+    }
+
+    /// Whether scale vectors have been folded into two dense inference matmuls (`fold_for_inference`).
+    #[must_use]
+    pub fn is_folded(&self) -> bool {
+        self.folded.is_some()
+    }
+
+    /// Fold the six scale vectors into the binary factors for fast inference (`W_in`, `W_out`),
+    /// matching `LittleBitLinear.fold_for_inference()` from upstream PR #28.
+    ///
+    /// Keeps `DType::F16` unfolded so the overflow-safe `f16` forward path remains active.
+    ///
+    /// # Errors
+    /// Returns an error if tensor folding or casting fails.
+    pub fn fold_for_inference(&mut self) -> Result<()> {
+        if self.folded.is_some() {
+            return Ok(());
+        }
+        let dtype = self.main.v.as_tensor().dtype();
+        if dtype == DType::F16 {
+            return Ok(());
+        }
+
+        let (w_in, w_out) = self
+            .main
+            .fold_branch(self.quant_func, self.binarized, dtype)?;
+        let (w_in, w_out) = if let Some(res) = &self.residual {
+            let (w_in_r, w_out_r) = res.fold_branch(self.quant_func, self.binarized, dtype)?;
+            (
+                Tensor::cat(&[&w_in, &w_in_r], 0)?,
+                Tensor::cat(&[&w_out, &w_out_r], 1)?,
+            )
+        } else {
+            (w_in, w_out)
+        };
+
+        self.folded = Some(FoldedInference {
+            w_in_t: w_in.t()?.contiguous()?,
+            w_out_t: w_out.t()?.contiguous()?,
+        });
         Ok(())
     }
 
@@ -1445,6 +1542,36 @@ mod tests {
                 let norm = g.sqr()?.sum_all()?.to_scalar::<f32>()?;
                 assert!(norm.is_finite() && norm > 0.0, "zero or NaN grad: {norm}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fold_for_inference_matches_unfolded_forward() -> Result<()> {
+        for residual in [false, true] {
+            let w = random_tensor(32, 48, 29)?;
+            let bias = random_tensor(1, 32, 31)?.reshape(32)?;
+            let cfg = LittleBitConfig {
+                quant_func: QuantFunc::SteBinary,
+                eff_bit: None,
+                split_dim: 8,
+                residual,
+                use_itq: false,
+                ..Default::default()
+            };
+            let mut layer =
+                LittleBitLinear::from_dense_weight(&w, Some(&bias), &cfg, 1.0, TrainMode::Eval, 7)?;
+            let x = random_tensor(3, 48, 37)?;
+            let y_unfolded = layer.forward(&x)?;
+            layer.fold_for_inference()?;
+            assert!(layer.is_folded());
+            let y_folded = layer.forward(&x)?;
+            let diff = y_unfolded
+                .sub(&y_folded)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(diff < 1e-4, "folded drift for residual={residual}: {diff}");
         }
         Ok(())
     }

@@ -612,8 +612,16 @@ impl BitBudget {
         let split_calc_float =
             estimate_split_dim(in_features, out_features, config.eff_bit, residual)
                 .map(|v| v * ratio_factor);
-        let split_dim =
+        let mut split_dim =
             finalize_split_dim(split_calc_float, config.split_dim, config.min_split_dim);
+        // Factorization rank cannot exceed min(in_features, out_features) (upstream #35/#36).
+        let max_rank = in_features.min(out_features);
+        if max_rank > 0 && split_dim > max_rank {
+            eprintln!(
+                "LittleBitLinear {in_features}->{out_features}: split_dim {split_dim} exceeds min(in, out); capped at {max_rank}"
+            );
+            split_dim = max_rank;
+        }
         let eff_bit_actual = compute_eff_bits(in_features, out_features, split_dim, residual);
         let total_bit_usage = eff_bit_actual * (in_features as f64) * (out_features as f64);
         Self {
@@ -766,5 +774,20 @@ mod tests {
         assert!(resolved.residual);
         assert!(resolved.use_itq);
         assert_eq!(resolved.split_dim, 256);
+    }
+
+    #[test]
+    fn bit_budget_caps_split_dim_at_min_in_out() {
+        let cfg = LittleBitConfig {
+            eff_bit: Some(8.0),
+            split_dim: 1024,
+            min_split_dim: 8,
+            residual: false,
+            ..Default::default()
+        };
+        let budget = BitBudget::resolve(256, 32, &cfg, 1.0);
+        assert_eq!(budget.split_dim, 32);
+        let expected_eff = compute_eff_bits(256, 32, 32, ResidualMode::Single);
+        assert!((budget.eff_bit_actual - expected_eff).abs() < 1e-12);
     }
 }

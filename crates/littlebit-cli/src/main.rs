@@ -19,9 +19,9 @@ use littlebit_models::{
     LittleBitModel, LoadOptions, PushOptions, StreamingQuantizeOptions,
 };
 use littlebit_train::{
-    evaluate_multiple_choice, evaluate_perplexity, load_eval_tokens, load_multiple_choice_jsonl,
-    load_tokenizer, prepare_dataset, DatasetKind, KdTrainer, PplResult, TrainingConfig, ZeroConfig,
-    ZeroShotTaskResult, DEFAULT_BLOCK_SIZE,
+    evaluate_multiple_choice, evaluate_perplexity_batched, load_eval_tokens,
+    load_multiple_choice_jsonl, load_tokenizer, prepare_dataset, DatasetKind, KdTrainer, PplResult,
+    TrainingConfig, ZeroConfig, ZeroShotTaskResult, DEFAULT_BLOCK_SIZE,
 };
 
 #[derive(Debug, Parser)]
@@ -258,6 +258,14 @@ enum Commands {
         #[arg(long, alias = "l2l_loss_scale", default_value_t = 10.0)]
         l2l_loss_scale: f64,
 
+        /// Chunk KD KL loss into N flattened tokens to lower peak memory (0 = disabled).
+        #[arg(long, alias = "ce_chunk_size", default_value_t = 0)]
+        ce_chunk_size: usize,
+
+        /// Log training metrics every N optimizer steps.
+        #[arg(long, alias = "logging_steps", default_value_t = 1)]
+        logging_steps: usize,
+
         /// Optional DeepSpeed reference config path (`configs/zero*.json`).
         #[arg(long, alias = "ds_config_path")]
         ds_config_path: Option<PathBuf>,
@@ -319,6 +327,10 @@ enum Commands {
         /// Context length for perplexity evaluation (defaults to model config).
         #[arg(long)]
         seqlen: Option<usize>,
+
+        /// Batch size for perplexity evaluation.
+        #[arg(long, alias = "batch_size", default_value_t = 1)]
+        batch_size: usize,
 
         /// Emit evaluation metrics as JSON.
         #[arg(long)]
@@ -615,6 +627,8 @@ fn main() -> Result<()> {
             adam_beta1,
             adam_beta2,
             l2l_loss_scale,
+            ce_chunk_size,
+            logging_steps,
             ds_config_path,
             block_size,
             max_remote_docs,
@@ -692,6 +706,8 @@ fn main() -> Result<()> {
                     .unwrap_or(1.0),
                 cos_min_ratio: zero_cfg.as_ref().map_or(0.0001, ZeroConfig::cos_min_ratio),
                 l2l_loss_scale: *l2l_loss_scale,
+                ce_chunk_size: *ce_chunk_size,
+                logging_steps: *logging_steps,
                 save_dir: Some(out_dir.clone()),
                 exp_name: exp_name.clone(),
                 run_name: run_name.clone(),
@@ -721,6 +737,7 @@ fn main() -> Result<()> {
             zeroshot_file,
             limit,
             seqlen,
+            batch_size,
             json,
             quant,
         } => {
@@ -764,10 +781,11 @@ fn main() -> Result<()> {
                     cli.global.cache_dir.as_deref(),
                     cli.global.token.as_deref(),
                 )?;
-                let res = evaluate_perplexity(
+                let res = evaluate_perplexity_batched(
                     &model,
                     &tokens,
                     effective_seqlen,
+                    *batch_size,
                     &file.display().to_string(),
                     &device,
                 )?;
@@ -783,7 +801,14 @@ fn main() -> Result<()> {
                     cli.global.cache_dir.as_deref(),
                     cli.global.token.as_deref(),
                 )?;
-                let res = evaluate_perplexity(&model, &tokens, effective_seqlen, ds_name, &device)?;
+                let res = evaluate_perplexity_batched(
+                    &model,
+                    &tokens,
+                    effective_seqlen,
+                    *batch_size,
+                    ds_name,
+                    &device,
+                )?;
                 ppl_results.push(res);
             }
 

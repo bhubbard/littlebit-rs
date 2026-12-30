@@ -17,7 +17,7 @@ use littlebit_core::{CastPolicy, LittleBitConfig};
 use littlebit_models::{CausalLm, HiddenStatesMode, LittleBitModel, ParameterStats};
 
 use crate::error::{Result, TrainError};
-use crate::loss::compute_kd_loss;
+use crate::loss::compute_kd_loss_chunked;
 use crate::scheduler::CosineWarmupScheduler;
 
 /// Hyperparameters for [`KdTrainer`].
@@ -49,6 +49,10 @@ pub struct TrainingConfig {
     pub cos_min_ratio: f64,
     /// Multiplier for summed layer-to-layer hidden-state MSE loss (`10.0` default).
     pub l2l_loss_scale: f64,
+    /// Chunk KD KL loss into N flattened tokens (0 = unchunked, upstream PR #56).
+    pub ce_chunk_size: usize,
+    /// Emit step logs and metrics every N optimizer steps (`1` = every step, upstream PR #44).
+    pub logging_steps: usize,
     /// Output directory where checkpoints and metrics logs are saved (optional).
     pub save_dir: Option<PathBuf>,
     /// Experiment name metadata.
@@ -75,6 +79,8 @@ impl Default for TrainingConfig {
             max_grad_norm: 1.0,
             cos_min_ratio: 0.0001,
             l2l_loss_scale: 10.0,
+            ce_chunk_size: 0,
+            logging_steps: 1,
             save_dir: None,
             exp_name: "LittleBit".to_string(),
             run_name: "littlebit_run".to_string(),
@@ -248,7 +254,12 @@ impl KdTrainer {
             let teacher_out = teacher.forward(&input_ids, None, HiddenStatesMode::All)?;
             let student_out = student.forward(&input_ids, None, HiddenStatesMode::All)?;
 
-            let loss_bd = compute_kd_loss(&student_out, &teacher_out, self.config.l2l_loss_scale)?;
+            let loss_bd = compute_kd_loss_chunked(
+                &student_out,
+                &teacher_out,
+                self.config.l2l_loss_scale,
+                self.config.ce_chunk_size,
+            )?;
             let scaled_loss = (loss_bd.total / (grad_accum as f64))?;
             let step_grads = scaled_loss.backward()?;
 
@@ -290,17 +301,22 @@ impl KdTrainer {
                         l2l_loss: l2l_avg,
                         lr,
                     };
-                    info!(
-                        step = metric.step,
-                        epoch = format!("{:.3}", metric.epoch),
-                        loss = format!("{:.6}", metric.total_loss),
-                        kd_loss = format!("{:.6}", metric.kd_loss),
-                        l2l_loss = format!("{:.6}", metric.l2l_loss),
-                        lr = format!("{:.3e}", metric.lr),
-                        "training step"
-                    );
-                    if let Some(file) = &mut log_file {
-                        writeln!(file, "{}", serde_json::to_string(&metric)?)?;
+                    let logging_steps = self.config.logging_steps.max(1);
+                    let should_log =
+                        opt_step.is_multiple_of(logging_steps) || micro_idx == total_micro_batches;
+                    if should_log {
+                        info!(
+                            step = metric.step,
+                            epoch = format!("{:.3}", metric.epoch),
+                            loss = format!("{:.6}", metric.total_loss),
+                            kd_loss = format!("{:.6}", metric.kd_loss),
+                            l2l_loss = format!("{:.6}", metric.l2l_loss),
+                            lr = format!("{:.3e}", metric.lr),
+                            "training step"
+                        );
+                        if let Some(file) = &mut log_file {
+                            writeln!(file, "{}", serde_json::to_string(&metric)?)?;
+                        }
                     }
                     history.push(metric);
                 }

@@ -38,6 +38,22 @@ pub fn evaluate_perplexity(
     dataset_name: &str,
     device: &Device,
 ) -> Result<PplResult> {
+    evaluate_perplexity_batched(model, token_ids, seqlen, 1, dataset_name, device)
+}
+
+/// Evaluate autoregressive perplexity on a flat token stream in `batch_size` chunks,
+/// summing token cross-entropy losses in `f64` (upstream PR #29).
+///
+/// # Errors
+/// Returns an error if `seqlen < 2`, `token_ids.len() < seqlen`, or model forward passes fail.
+pub fn evaluate_perplexity_batched(
+    model: &CausalLm,
+    token_ids: &[u32],
+    seqlen: usize,
+    batch_size: usize,
+    dataset_name: &str,
+    device: &Device,
+) -> Result<PplResult> {
     if seqlen < 2 {
         return Err(TrainError::InvalidArgument(format!(
             "seqlen must be >= 2 for perplexity evaluation, got {seqlen}"
@@ -51,24 +67,35 @@ pub fn evaluate_perplexity(
         )));
     }
 
+    let bs_step = batch_size.max(1);
     let mut total_nll = 0.0_f64;
     let pred_tokens_per_sample = seqlen - 1;
 
-    for i in 0..nsamples {
-        let chunk = &token_ids[i * seqlen..(i + 1) * seqlen];
-        let batch = Tensor::from_slice(chunk, (1, seqlen), device)?;
+    let mut i = 0usize;
+    while i < nsamples {
+        let cur_bs = bs_step.min(nsamples - i);
+        let mut batch_ids = Vec::with_capacity(cur_bs * seqlen);
+        let mut label_ids = Vec::with_capacity(cur_bs * pred_tokens_per_sample);
+        for b in 0..cur_bs {
+            let chunk = &token_ids[(i + b) * seqlen..(i + b + 1) * seqlen];
+            batch_ids.extend_from_slice(chunk);
+            label_ids.extend_from_slice(&chunk[1..]);
+        }
+
+        let batch = Tensor::from_vec(batch_ids, (cur_bs, seqlen), device)?;
         let out = model.forward(&batch, None, HiddenStatesMode::None)?;
         let vocab_size = out.logits.dims()[2];
 
         let shift_logits = out
             .logits
-            .i((0, ..pred_tokens_per_sample, ..))?
-            .reshape((pred_tokens_per_sample, vocab_size))?
+            .i((.., ..pred_tokens_per_sample, ..))?
+            .reshape((cur_bs * pred_tokens_per_sample, vocab_size))?
             .to_dtype(DType::F32)?;
-        let shift_labels = Tensor::from_slice(&chunk[1..], pred_tokens_per_sample, device)?;
+        let shift_labels = Tensor::from_vec(label_ids, cur_bs * pred_tokens_per_sample, device)?;
         let loss = candle_nn::loss::cross_entropy(&shift_logits, &shift_labels)?
             .to_scalar::<f32>()? as f64;
-        total_nll += loss * (pred_tokens_per_sample as f64);
+        total_nll += loss * ((cur_bs * pred_tokens_per_sample) as f64);
+        i += cur_bs;
     }
 
     let total_tokens = (nsamples * pred_tokens_per_sample) as f64;
@@ -337,6 +364,8 @@ mod tests {
             "expected uniform PPL=32.0, got {}",
             ppl.perplexity
         );
+        let ppl_batched = evaluate_perplexity_batched(&model, &tokens, 6, 2, "uniform_test", &dev)?;
+        assert!((ppl_batched.perplexity - ppl.perplexity).abs() < 1e-5);
         Ok(())
     }
 
